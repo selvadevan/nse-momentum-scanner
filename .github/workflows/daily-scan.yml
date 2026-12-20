@@ -1,0 +1,133 @@
+name: Daily NSE momentum scan
+
+on:
+  schedule:
+    # 11:07 UTC = 16:37 IST, about an hour after the 15:30 IST close, which
+    # gives Yahoo time to finalise the daily candle. Weekdays only; NSE
+    # holidays are handled by the scanner's own staleness and idempotency
+    # guards rather than by the cron expression.
+    # Deliberately not on the hour: scheduled runs queued at :00 are the most
+    # likely to be delayed or dropped by GitHub.
+    - cron: '7 11 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force_rerun:
+        description: 'Re-scan and re-email even if this candle was already processed'
+        type: boolean
+        default: false
+      refresh_symbols:
+        description: 'Refresh symbols.csv from NSE before scanning'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-nse-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      NIFTY_INDEX: nifty500
+      MIN_COVERAGE: '0.80'
+      EMAIL_ON_NO_SIGNALS: 'true'
+      FORCE_RERUN: ${{ inputs.force_rerun && '1' || '0' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Refresh symbol universe
+        # Non-fatal: the script keeps the committed symbols.csv on any failure.
+        if: github.event_name == 'schedule' || inputs.refresh_symbols
+        run: python fetch_symbols.py
+
+      - name: Run scanner
+        id: scan
+        run: |
+          set +e
+          python scan.py
+          code=$?
+          set -e
+          echo "Scanner exited with $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+          # An unhandled crash writes no payload; synthesise one so a hard
+          # failure still reaches the inbox instead of being silent.
+          if [ ! -f results/email_subject.txt ]; then
+            echo "[NSE Scan] FAILED - scanner crashed (exit $code)" > results/email_subject.txt
+            printf '%s\n' \
+              '<p style="font-family:sans-serif">The scanner exited with code '"$code"' without writing a report.</p>' \
+              '<p style="font-family:sans-serif">See the workflow run log for the traceback.</p>' \
+              > results/email_body.html
+            echo "1" > results/email_send.flag
+          fi
+
+          {
+            echo "send=$(cat results/email_send.flag 2>/dev/null || echo 1)"
+            echo "subject=$(head -c 900 results/email_subject.txt | tr -d '\r\n')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Email the report
+        if: steps.scan.outputs.send == '1'
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_APP_PASSWORD }}
+          subject: ${{ steps.scan.outputs.subject }}
+          to: ${{ secrets.MAIL_TO }}
+          from: NSE Momentum Scanner <${{ secrets.MAIL_USERNAME }}>
+          html_body: file://results/email_body.html
+          convert_markdown: false
+
+      - name: Attach results to the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-results
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Commit results
+        # Only on a clean publish. A degraded run must not overwrite history,
+        # and the committed scan_<date>.csv is what makes the idempotency
+        # guard work on the next non-trading day.
+        if: steps.scan.outputs.code == '0'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A symbols.csv results
+          if git diff --cached --quiet; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git commit -m "Scan results $(date -u +%Y-%m-%d) [skip ci]"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Mark the run failed if the scan was degraded
+        # 0 = published, 4 = nothing new to do. Anything else is a real problem
+        # and should show as a red run, not a green one.
+        if: steps.scan.outputs.code != '0' && steps.scan.outputs.code != '4'
+        run: |
+          echo "::error::Scanner exited with ${{ steps.scan.outputs.code }}"
+          exit 1

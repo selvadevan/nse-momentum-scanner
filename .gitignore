@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.DS_Store
+results/email_body.html
+results/email_subject.txt
+results/email_send.flag

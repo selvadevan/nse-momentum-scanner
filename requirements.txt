@@ -1,0 +1,7 @@
+# yfinance is deliberately not pinned to an exact version: it breaks whenever
+# Yahoo changes its endpoints and is fixed in a patch release. Keep it floating
+# within the major so Dependabot or a rerun picks up the fix.
+yfinance>=1.9,<2
+pandas>=2.2
+numpy>=1.26
+requests>=2.31
